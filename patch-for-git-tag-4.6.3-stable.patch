@@ -1,0 +1,368 @@
+From 91dddb64958ba827b628f11434d2cf5e77011c2b Mon Sep 17 00:00:00 2001
+From: Nikita Krapivin <krapivin_n@e2k.mcst.container.ru>
+Date: Sun, 24 May 2026 10:23:42 +0300
+Subject: [PATCH] [linuxbsd] Implement support for the Elbrus E2K CPU
+ architecture
+
+---
+ core/config/engine.cpp                               |  2 ++
+ core/extension/gdextension_interface.cpp             | 12 ++++++++++--
+ core/math/dynamic_bvh.h                              | 10 ++++++++--
+ core/os/os.cpp                                       |  4 ++++
+ core/string/translation_server.cpp                   |  3 +++
+ core/string/translation_server.h                     |  2 +-
+ doc/classes/Engine.xml                               |  2 +-
+ editor/export/gdextension_export_plugin.h            |  1 +
+ editor/inspector/editor_property_name_processor.cpp  |  1 +
+ modules/mono/editor/hostfxr_resolver.cpp             |  1 +
+ platform/linuxbsd/detect.py                          |  2 +-
+ .../doc_classes/EditorExportPlatformLinuxBSD.xml     |  2 +-
+ platform/linuxbsd/export/export_plugin.cpp           |  4 +++-
+ platform/linuxbsd/wayland/wayland_embedder.h         |  8 ++++----
+ platform_methods.py                                  |  3 ++-
+ scene/2d/polygon_2d.cpp                              |  2 +-
+ servers/rendering/renderer_scene_cull.h              |  5 ++++-
+ thirdparty/astcenc/astcenc_mathlib.h                 |  2 +-
+ thirdparty/libwebp/src/dsp/cpu.h                     |  4 ++--
+ thirdparty/openxr/src/common/platform_utils.hpp      |  2 ++
+ thirdparty/zstd/common/bitstream.h                   |  2 +-
+ 21 files changed, 54 insertions(+), 20 deletions(-)
+
+diff --git a/core/config/engine.cpp b/core/config/engine.cpp
+index 154fed8..542810e 100644
+--- a/core/config/engine.cpp
++++ b/core/config/engine.cpp
+@@ -266,6 +266,8 @@ String Engine::get_architecture_name() const {
+ 	return "wasm64";
+ #elif defined(__wasm32__)
+ 	return "wasm32";
++#elif defined(__e2k__)
++        return "e2k";
+ #endif
+ }
+ 
+diff --git a/core/extension/gdextension_interface.cpp b/core/extension/gdextension_interface.cpp
+index 539e52e..c4eaa57 100644
+--- a/core/extension/gdextension_interface.cpp
++++ b/core/extension/gdextension_interface.cpp
+@@ -601,7 +601,11 @@ static GDExtensionVariantFromTypeConstructorFunc gdextension_get_variant_from_ty
+ 		case GDEXTENSION_VARIANT_TYPE_STRING_NAME:
+ 			return VariantTypeConstructor<StringName>::variant_from_type;
+ 		case GDEXTENSION_VARIANT_TYPE_NODE_PATH:
+-			return VariantTypeConstructor<NodePath>::variant_from_type;
++			// return VariantTypeConstructor<NodePath>::variant_from_type;
++			return [](void *r_variant, void *p_value) -> void {
++				// r_variant is provided by caller as uninitialized memory
++				memnew_placement(r_variant, Variant(*((NodePath *)p_value)));
++			};
+ 		case GDEXTENSION_VARIANT_TYPE_RID:
+ 			return VariantTypeConstructor<RID>::variant_from_type;
+ 		case GDEXTENSION_VARIANT_TYPE_OBJECT:
+@@ -686,7 +690,11 @@ static GDExtensionTypeFromVariantConstructorFunc gdextension_get_variant_to_type
+ 		case GDEXTENSION_VARIANT_TYPE_STRING_NAME:
+ 			return VariantTypeConstructor<StringName>::type_from_variant;
+ 		case GDEXTENSION_VARIANT_TYPE_NODE_PATH:
+-			return VariantTypeConstructor<NodePath>::type_from_variant;
++			// return VariantTypeConstructor<NodePath>::type_from_variant;
++			return [](void *r_value, void *p_variant) -> void {
++				// r_value is provided by caller as uninitialized memory
++				memnew_placement(r_value, NodePath(static_cast<NodePath>(*reinterpret_cast<Variant *>(p_variant))));
++			};
+ 		case GDEXTENSION_VARIANT_TYPE_RID:
+ 			return VariantTypeConstructor<RID>::type_from_variant;
+ 		case GDEXTENSION_VARIANT_TYPE_OBJECT:
+diff --git a/core/math/dynamic_bvh.h b/core/math/dynamic_bvh.h
+index 10e4e06..a46f3e2 100644
+--- a/core/math/dynamic_bvh.h
++++ b/core/math/dynamic_bvh.h
+@@ -305,9 +305,15 @@ public:
+ 	};
+ 
+ 	template <typename QueryResult>
+-	_FORCE_INLINE_ void aabb_query(const AABB &p_aabb, QueryResult &r_result);
++#ifndef __e2k__
++	_FORCE_INLINE_
++#endif /* __e2k__ */
++	void aabb_query(const AABB &p_aabb, QueryResult &r_result);
+ 	template <typename QueryResult>
+-	_FORCE_INLINE_ void convex_query(const Plane *p_planes, int p_plane_count, const Vector3 *p_points, int p_point_count, QueryResult &r_result);
++#ifndef __e2k__
++	_FORCE_INLINE_
++#endif /* __e2k__ */
++	void convex_query(const Plane *p_planes, int p_plane_count, const Vector3 *p_points, int p_point_count, QueryResult &r_result);
+ 	template <typename QueryResult>
+ 	_FORCE_INLINE_ void ray_query(const Vector3 &p_from, const Vector3 &p_to, QueryResult &r_result);
+ 
+diff --git a/core/os/os.cpp b/core/os/os.cpp
+index 1d6561a..59cf2b4 100644
+--- a/core/os/os.cpp
++++ b/core/os/os.cpp
+@@ -602,6 +602,10 @@ bool OS::has_feature(const String &p_feature) {
+ 	if (p_feature == "loongarch64") {
+ 		return true;
+ 	}
++#elif defined(__e2k__)
++        if (p_feature == "e2k") {
++                return true;
++        }
+ #endif
+ 
+ #if defined(IOS_SIMULATOR) || defined(VISIONOS_SIMULATOR)
+diff --git a/core/string/translation_server.cpp b/core/string/translation_server.cpp
+index d33bad6..a7037b0 100644
+--- a/core/string/translation_server.cpp
++++ b/core/string/translation_server.cpp
+@@ -783,3 +783,6 @@ TranslationServer::TranslationServer() {
+ 
+ 	init_locale_info();
+ }
++
++// e2k fix
++HashMap<String, HashSet<String>> TranslationServer::language_script_map;
+diff --git a/core/string/translation_server.h b/core/string/translation_server.h
+index aa64c81..7dcf50e 100644
+--- a/core/string/translation_server.h
++++ b/core/string/translation_server.h
+@@ -92,7 +92,7 @@ class TranslationServer : public Object {
+ 	static inline HashMap<String, String> variant_map;
+ 	static inline HashMap<String, String> plural_rules_map;
+ 	static inline HashMap<String, int> num_system_map;
+-	static inline HashMap<String, HashSet<String>> language_script_map;
++	static HashMap<String, HashSet<String>> language_script_map;
+ 
+ 	void init_locale_info();
+ 
+diff --git a/doc/classes/Engine.xml b/doc/classes/Engine.xml
+index 48981a3..6f56bbd 100644
+--- a/doc/classes/Engine.xml
++++ b/doc/classes/Engine.xml
+@@ -22,7 +22,7 @@
+ 		<method name="get_architecture_name" qualifiers="const">
+ 			<return type="String" />
+ 			<description>
+-				Returns the name of the CPU architecture the Godot binary was built for. Possible return values include [code]"x86_64"[/code], [code]"x86_32"[/code], [code]"arm64"[/code], [code]"arm32"[/code], [code]"rv64"[/code], [code]"ppc64"[/code], [code]"loongarch64"[/code], [code]"wasm64"[/code], and [code]"wasm32"[/code].
++				Returns the name of the CPU architecture the Godot binary was built for. Possible return values include [code]"x86_64"[/code], [code]"x86_32"[/code], [code]"arm64"[/code], [code]"arm32"[/code], [code]"rv64"[/code], [code]"ppc64"[/code], [code]"loongarch64"[/code], [code]"wasm64"[/code], [code]"wasm32"[/code], and [code]"e2k"[/code].
+ 				To detect whether the current build is 64-bit, or the type of architecture, don't use the architecture name. Instead, use [method OS.has_feature] to check for the [code]"64"[/code] feature tag, or tags such as [code]"x86"[/code] or [code]"arm"[/code]. See the [url=$DOCS_URL/tutorials/export/feature_tags.html]Feature Tags[/url] documentation for more details.
+ 				[b]Note:[/b] This method does [i]not[/i] return the name of the system's CPU architecture (like [method OS.get_processor_name]). For example, when running an [code]x86_32[/code] Godot binary on an [code]x86_64[/code] system, the returned value will still be [code]"x86_32"[/code].
+ 			</description>
+diff --git a/editor/export/gdextension_export_plugin.h b/editor/export/gdextension_export_plugin.h
+index 56fc389..7802b40 100644
+--- a/editor/export/gdextension_export_plugin.h
++++ b/editor/export/gdextension_export_plugin.h
+@@ -74,6 +74,7 @@ void GDExtensionExportPlugin::_export_file(const String &p_path, const String &p
+ 	all_archs.insert("ppc64");
+ 	all_archs.insert("wasm32");
+ 	all_archs.insert("loongarch64");
++	all_archs.insert("e2k");
+ 	all_archs.insert("universal");
+ 
+ 	HashSet<String> archs;
+diff --git a/editor/inspector/editor_property_name_processor.cpp b/editor/inspector/editor_property_name_processor.cpp
+index be040b7..8f89cb7 100644
+--- a/editor/inspector/editor_property_name_processor.cpp
++++ b/editor/inspector/editor_property_name_processor.cpp
+@@ -260,6 +260,7 @@ EditorPropertyNameProcessor::EditorPropertyNameProcessor() {
+ 	capitalize_string_remaps["png"] = "PNG";
+ 	capitalize_string_remaps["po2"] = "(Power of 2)"; // Unit.
+ 	capitalize_string_remaps["ppc64"] = "ppc64";
++        capitalize_string_remaps["e2k"] = "e2k";
+ 	capitalize_string_remaps["pvrtc"] = "PVRTC";
+ 	capitalize_string_remaps["pvs"] = "PVS";
+ 	capitalize_string_remaps["rcodesign"] = "rcodesign";
+diff --git a/modules/mono/editor/hostfxr_resolver.cpp b/modules/mono/editor/hostfxr_resolver.cpp
+index f3a0718..53976ad 100644
+--- a/modules/mono/editor/hostfxr_resolver.cpp
++++ b/modules/mono/editor/hostfxr_resolver.cpp
+@@ -145,6 +145,7 @@ static const char *arch_name_map[][2] = {
+ 	{ "rv64", "riscv64" },
+ 	{ "x86_64", "x64" },
+ 	{ "x86_32", "x86" },
++	{ "e2k", "e2k" },
+ 	{ nullptr, nullptr }
+ };
+ 
+diff --git a/platform/linuxbsd/detect.py b/platform/linuxbsd/detect.py
+index 35415dc..b5e3100 100644
+--- a/platform/linuxbsd/detect.py
++++ b/platform/linuxbsd/detect.py
+@@ -73,7 +73,7 @@ def get_flags():
+ 
+ def configure(env: "SConsEnvironment"):
+     # Validate arch.
+-    supported_arches = ["x86_32", "x86_64", "arm32", "arm64", "rv64", "ppc64", "loongarch64"]
++    supported_arches = ["x86_32", "x86_64", "arm32", "arm64", "rv64", "ppc64", "loongarch64", "e2k"]
+     validate_arch(env["arch"], get_name(), supported_arches)
+ 
+     ## Build type
+diff --git a/platform/linuxbsd/doc_classes/EditorExportPlatformLinuxBSD.xml b/platform/linuxbsd/doc_classes/EditorExportPlatformLinuxBSD.xml
+index 3a7f086..abf3192 100644
+--- a/platform/linuxbsd/doc_classes/EditorExportPlatformLinuxBSD.xml
++++ b/platform/linuxbsd/doc_classes/EditorExportPlatformLinuxBSD.xml
+@@ -11,7 +11,7 @@
+ 	<members>
+ 		<member name="binary_format/architecture" type="String" setter="" getter="">
+ 			Application executable architecture.
+-			Supported architectures: [code]x86_32[/code], [code]x86_64[/code], [code]arm64[/code], [code]arm32[/code], [code]rv64[/code], [code]ppc64[/code], and [code]loongarch64[/code].
++			Supported architectures: [code]x86_32[/code], [code]x86_64[/code], [code]arm64[/code], [code]arm32[/code], [code]rv64[/code], [code]ppc64[/code], [code]loongarch64[/code], and [code]e2k[/code].
+ 			Official export templates include [code]x86_32[/code], [code]x86_64[/code], [code]arm32[/code], and [code]arm64[/code] binaries only.
+ 		</member>
+ 		<member name="binary_format/embed_pck" type="bool" setter="" getter="">
+diff --git a/platform/linuxbsd/export/export_plugin.cpp b/platform/linuxbsd/export/export_plugin.cpp
+index 0b782f9..de63cea 100644
+--- a/platform/linuxbsd/export/export_plugin.cpp
++++ b/platform/linuxbsd/export/export_plugin.cpp
+@@ -185,7 +185,7 @@ bool EditorExportPlatformLinuxBSD::get_export_option_visibility(const EditorExpo
+ void EditorExportPlatformLinuxBSD::get_export_options(List<ExportOption> *r_options) const {
+ 	EditorExportPlatformPC::get_export_options(r_options);
+ 
+-	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "binary_format/architecture", PROPERTY_HINT_ENUM, "x86_64,x86_32,arm64,arm32,rv64,ppc64,loongarch64"), "x86_64"));
++	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "binary_format/architecture", PROPERTY_HINT_ENUM, "x86_64,x86_32,arm64,arm32,rv64,ppc64,loongarch64,e2k"), "x86_64"));
+ 
+ 	String run_script = "#!/usr/bin/env bash\n"
+ 						"export DISPLAY=:0\n"
+@@ -293,6 +293,8 @@ String EditorExportPlatformLinuxBSD::_get_exe_arch(const String &p_path) const {
+ 			return "rv64";
+ 		case 0x0102:
+ 			return "loongarch64";
++                case 0x00af:
++                        return "e2k";
+ 		default:
+ 			return "unknown";
+ 	}
+diff --git a/platform/linuxbsd/wayland/wayland_embedder.h b/platform/linuxbsd/wayland/wayland_embedder.h
+index 67f92fe..e2b1e73 100644
+--- a/platform/linuxbsd/wayland/wayland_embedder.h
++++ b/platform/linuxbsd/wayland/wayland_embedder.h
+@@ -102,6 +102,10 @@ class WaylandEmbedder {
+ 		ERROR,
+ 	};
+ 
++        static constexpr uint32_t INVALID_ID = 0;
++        static constexpr uint32_t DISPLAY_ID = 1;
++        static constexpr uint32_t REGISTRY_ID = 2;
++
+ 	struct msg_info {
+ 		uint32_t raw_id = 0;
+ 		uint16_t size = 0;
+@@ -468,10 +472,6 @@ class WaylandEmbedder {
+ 			&godot_embedding_compositor_interface,
+ 	});
+ 
+-	static constexpr uint32_t INVALID_ID = 0;
+-	static constexpr uint32_t DISPLAY_ID = 1;
+-	static constexpr uint32_t REGISTRY_ID = 2;
+-
+ 	int proxy_socket = -1;
+ 	int compositor_socket = -1;
+ 
+diff --git a/platform_methods.py b/platform_methods.py
+index af9134a..fd1816c 100644
+--- a/platform_methods.py
++++ b/platform_methods.py
+@@ -17,7 +17,7 @@ compatibility_platform_aliases = {
+ }
+ 
+ # CPU architecture options.
+-architectures = ["x86_32", "x86_64", "arm32", "arm64", "rv64", "ppc64", "wasm32", "loongarch64"]
++architectures = ["x86_32", "x86_64", "arm32", "arm64", "rv64", "ppc64", "wasm32", "loongarch64", "e2k"]
+ architecture_aliases = {
+     "x86": "x86_32",
+     "x64": "x86_64",
+@@ -31,6 +31,7 @@ architecture_aliases = {
+     "riscv64": "rv64",
+     "ppc64le": "ppc64",
+     "loong64": "loongarch64",
++    "e2k": "e2k",
+ }
+ 
+ 
+diff --git a/scene/2d/polygon_2d.cpp b/scene/2d/polygon_2d.cpp
+index 1dae698..40e6d2e 100644
+--- a/scene/2d/polygon_2d.cpp
++++ b/scene/2d/polygon_2d.cpp
+@@ -590,7 +590,7 @@ void Polygon2D::_set_bones(const Array &p_bones) {
+ 	clear_bones();
+ 	for (int i = 0; i < p_bones.size(); i += 2) {
+ 		// Convert back from String to NodePath.
+-		add_bone(NodePath(p_bones[i]), p_bones[i + 1]);
++		add_bone(static_cast<NodePath>(p_bones[i]), p_bones[i + 1]);
+ 	}
+ }
+ 
+diff --git a/servers/rendering/renderer_scene_cull.h b/servers/rendering/renderer_scene_cull.h
+index 00104d9..6e31b6c 100644
+--- a/servers/rendering/renderer_scene_cull.h
++++ b/servers/rendering/renderer_scene_cull.h
+@@ -1077,7 +1077,10 @@ public:
+ 
+ 	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect);
+ 
+-	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
++#ifndef __e2k__
++	_FORCE_INLINE_
++#endif /* __e2k__ */
++	bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
+ 
+ 	RID _render_get_environment(RID p_camera, RID p_scenario);
+ 	RID _render_get_compositor(RID p_camera, RID p_scenario);
+diff --git a/thirdparty/astcenc/astcenc_mathlib.h b/thirdparty/astcenc/astcenc_mathlib.h
+index 5fd296d..07d7fc6 100644
+--- a/thirdparty/astcenc/astcenc_mathlib.h
++++ b/thirdparty/astcenc/astcenc_mathlib.h
+@@ -56,7 +56,7 @@
+ #endif
+ 
+ #ifndef ASTCENC_AVX
+-  #if defined(__AVX2__)
++  #if defined(__AVX2__) && !defined(__e2k__)
+     #define ASTCENC_AVX 2
+     #define ASTCENC_X86_GATHERS 1
+   #elif defined(__AVX__)
+diff --git a/thirdparty/libwebp/src/dsp/cpu.h b/thirdparty/libwebp/src/dsp/cpu.h
+index ef63219..f6d1570 100644
+--- a/thirdparty/libwebp/src/dsp/cpu.h
++++ b/thirdparty/libwebp/src/dsp/cpu.h
+@@ -85,12 +85,12 @@
+ #define WEBP_HAVE_SSE41
+ #endif
+ 
+-#if (defined(__AVX2__) || defined(WEBP_MSC_AVX2)) && \
++#if ((defined(__AVX2__) && !defined(__e2k__)) || defined(WEBP_MSC_AVX2)) && \
+     (!defined(HAVE_CONFIG_H) || defined(WEBP_HAVE_AVX2))
+ #define WEBP_USE_AVX2
+ #endif
+ 
+-#if defined(WEBP_USE_AVX2) && !defined(WEBP_HAVE_AVX2)
++#if defined(WEBP_USE_AVX2) && !defined(WEBP_HAVE_AVX2) && !defined(__e2k__)
+ #define WEBP_HAVE_AVX2
+ #endif
+ 
+diff --git a/thirdparty/openxr/src/common/platform_utils.hpp b/thirdparty/openxr/src/common/platform_utils.hpp
+index 2ceb511..80b4075 100644
+--- a/thirdparty/openxr/src/common/platform_utils.hpp
++++ b/thirdparty/openxr/src/common/platform_utils.hpp
+@@ -73,6 +73,8 @@
+ #define XR_ARCH_ABI "sparc64"
+ #elif defined(__loongarch64)
+ #define XR_ARCH_ABI "loongarch64"
++#elif defined(__e2k__)
++#define XR_ARCH_ABI "e2k"
+ #else
+ #error "No architecture string known!"
+ #endif
+diff --git a/thirdparty/zstd/common/bitstream.h b/thirdparty/zstd/common/bitstream.h
+index 3b7ad48..523f0f0 100644
+--- a/thirdparty/zstd/common/bitstream.h
++++ b/thirdparty/zstd/common/bitstream.h
+@@ -162,7 +162,7 @@ MEM_STATIC size_t BIT_initCStream(BIT_CStream_t* bitC,
+ FORCE_INLINE_TEMPLATE BitContainerType BIT_getLowerBits(BitContainerType bitContainer, U32 const nbBits)
+ {
+ #if STATIC_BMI2 && !defined(ZSTD_NO_INTRINSICS)
+-#  if (defined(__x86_64__) || defined(_M_X64)) && !defined(__ILP32__)
++#  if (defined(__x86_64__) || defined(_M_X64) || defined(__e2k__)) && !defined(__ILP32__)
+     return _bzhi_u64(bitContainer, nbBits);
+ #  else
+     DEBUG_STATIC_ASSERT(sizeof(bitContainer) == sizeof(U32));
+-- 
+2.28.0
+
